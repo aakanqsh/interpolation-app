@@ -80,7 +80,7 @@ Then use: `http://192.168.1.25:8108`
 
 Your CSV must contain:
 
-* `Timestamp(ms)`  → Unix time **in milliseconds** since 1970
+* `Timestamp(ms)` → Unix time **in milliseconds** since 1970
 * `Voltage(V)`
 * `Current(A)`
 
@@ -144,8 +144,7 @@ Large gaps can create misleading straight lines if interpolated.
 
 To avoid this, you set **Max gap allowed for interpolation (ms)**:
 
-* If the gap between two real samples is larger than this value,
-  interpolation outputs **NaN**, so plots show a break.
+* If the gap between two real samples is larger than this value, interpolation outputs **NaN** so plots show a break.
 
 Recommended starting value:
 
@@ -155,9 +154,9 @@ Recommended starting value:
 
 You can:
 
-* view original or interpolated dataset
-* paginate through data (100–10,000 rows per page)
-* download selected dataset as CSV
+* View original or interpolated dataset
+* Paginate through data (100–10,000 rows per page)
+* Download selected dataset as CSV
 
 ---
 
@@ -171,10 +170,10 @@ Features:
 * Fast Plotly WebGL rendering
 * Interactive controls:
 
-  * PAN (drag)
-  * zoom (mouse wheel)
-  * reset/zoom box (Plotly toolbar)
-  * time scrollbar (Plotly range slider)
+  * PAN (drag, including Y-axis)
+  * Zoom (mouse wheel)
+  * Reset/zoom box (Plotly toolbar)
+  * Time scrollbar (Plotly range slider)
 * Y-axis modes:
 
   * Min/Max + padding (recommended)
@@ -220,7 +219,7 @@ pip install -r requirements.txt
 
 ### Plot looks like it has long flat lines
 
-Increase max-gap protection or select smaller time window.
+Increase max-gap protection or select a smaller time window.
 
 ---
 
