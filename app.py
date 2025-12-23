@@ -1,21 +1,28 @@
 """
-Streamlit CSV Interpolation + Visualisation Dashboard (Python 3.8 compatible)
+Streamlit CSV Interpolation + Visualisation Dashboard (Python 3.12 server-ready)
+
+Install:
+  python -m pip install --upgrade pip
+  python -m pip install streamlit pandas numpy plotly
 
 Run:
-  pip install streamlit pandas numpy plotly
   python -m streamlit run app.py --server.address 0.0.0.0 --server.port 8108
 
-How to pan/zoom in plots:
-- Mouse wheel: zoom (enabled)
-- Drag on plot: PAN (enabled by default)
-- Use Plotly modebar icons (top-right) for zoom box / reset.
+Plot navigation (Plotly):
+- Mouse wheel: zoom (scrollZoom enabled)
+- Drag on plot: PAN (dragmode="pan")
+- Modebar (top-right): zoom box / reset, etc.
+
+NOTE (Streamlit 2025):
+- Replaced deprecated use_container_width with width="stretch"
+- Added wrappers so it still runs on older Streamlit versions too.
 """
 
 import io
 import re
 import hashlib
 from datetime import datetime, date, time
-from typing import Tuple, Optional
+from typing import Tuple, Optional, Dict
 
 import numpy as np
 import pandas as pd
@@ -24,16 +31,52 @@ import plotly.graph_objects as go
 
 
 # =============================================================================
-# 1) Streamlit page setup
+# 1) Page setup
 # =============================================================================
 st.set_page_config(page_title="CSV Interpolation (ms)", layout="wide")
 
 
+def _rerun():
+    """Streamlit renamed rerun API; support older/newer versions gracefully."""
+    try:
+        st.rerun()
+    except AttributeError:
+        st.experimental_rerun()
+
+
+# =============================================================================
+# 1.1) Width/Container compatibility wrappers (fixes 2025 warnings)
+# =============================================================================
+def st_dataframe_stretch(df, **kwargs):
+    """
+    Newer Streamlit: st.dataframe(..., width="stretch")
+    Older Streamlit: st.dataframe(..., use_container_width=True)
+    """
+    try:
+        return st.dataframe(df, width="stretch", **kwargs)
+    except TypeError:
+        return st.dataframe(df, use_container_width=True, **kwargs)
+
+
+def st_plotly_chart_stretch(fig, **kwargs):
+    """
+    Newer Streamlit: st.plotly_chart(..., width="stretch")
+    Older Streamlit: st.plotly_chart(..., use_container_width=True)
+    """
+    try:
+        return st.plotly_chart(fig, width="stretch", **kwargs)
+    except TypeError:
+        return st.plotly_chart(fig, use_container_width=True, **kwargs)
+
+
 # =============================================================================
 # 2) Small helper: styled buttons
-#    (Newer Streamlit supports button type="primary"; older does not.)
 # =============================================================================
 def sbutton(label: str, key: str, primary: bool = False, disabled: bool = False) -> bool:
+    """
+    Newer Streamlit supports st.button(..., type="primary").
+    Older versions do not. We fall back safely.
+    """
     try:
         return st.button(label, key=key, type=("primary" if primary else "secondary"), disabled=disabled)
     except TypeError:
@@ -41,17 +84,19 @@ def sbutton(label: str, key: str, primary: bool = False, disabled: bool = False)
 
 
 # =============================================================================
-# 3) Help panel (teacher-style explanations)
+# 3) Help panel (expanded, step-by-step)
 # =============================================================================
 def render_help() -> None:
-    with st.expander("Help / What do these options do? (with examples)", expanded=False):
+    with st.expander("Help / What do these options do? (step-by-step)", expanded=False):
         st.markdown(
             """
-### Required CSV columns
-Your CSV must contain:
+## A) Your CSV: required columns
+
+Your CSV must contain **three columns** (names can vary slightly; the app auto-detects common variations):
+
 - **Timestamp(ms)** : Unix epoch time in **milliseconds** since 1970  
-- **Voltage(V)**  
-- **Current(A)**  
+- **Voltage(V)**
+- **Current(A)**
 
 Example row:
 - Timestamp(ms) = `1765810000000`
@@ -60,54 +105,181 @@ Example row:
 
 ---
 
-### Multipliers (when your values are scaled)
-Sometimes sensors store values in smaller units:
-- If voltage is in **mV**, set **Voltage multiplier = 0.001**
-- If current is in **mA**, set **Current multiplier = 0.001**
-If values are already correct, keep multipliers as **1.0**.
+## B) Main page: Upload → Interpolate → Download
+
+### 1) Upload your CSV
+- Use the uploader to select your `.csv`.
+- The app will:
+  - rename columns to standard names,
+  - convert to numeric,
+  - **sort by timestamp**,
+  - average duplicates (same Timestamp repeated).
+
+### 2) Multipliers (optional, for unit scaling)
+Use this when your sensor stores values in smaller units:
+- If voltage is stored in **mV**, set **Voltage multiplier = 0.001**
+- If current is stored in **mA**, set **Current multiplier = 0.001**
+If your data is already in V and A, leave both as **1.0**.
+
+Why this exists:
+- Many loggers store integers like 87130 (mV) instead of 87.130 (V).
+
+### 3) Start time / End time
+These define the window you want to interpolate **inside** your uploaded data.
+
+Format required:
+`yyyy-mm-dd hh:mm:ss:ms`  
+Example:
+`2025-12-14 17:36:34:729`
+
+Rules:
+- Start must be >= first sample time
+- End must be <= last sample time
+- End must be greater than Start
+
+### 4) Interpolation step (ms)
+This controls how frequently the output points are generated.
+
+Example (step = 200 ms):  
+The output will contain:
+- ...:000
+- ...:200
+- ...:400
+- ...:600
+- ...:800
+- next second ...:000
+
+Smaller step:
+- more points,
+- smoother plots,
+- **bigger output CSV** and more CPU.
+
+### 5) Max gap allowed (ms) ✅ VERY IMPORTANT
+This prevents fake straight lines across big missing regions.
+
+If the gap between two real samples is bigger than **Max gap**:
+- we output **NaN** for the interpolated points in that gap,
+- Plotly will show a **break** (instead of a fake diagonal line).
+
+Good starting value:
+- **60,000 ms** (1 minute)
+
+If your data is sampled every 200 ms, you can use something like:
+- 2,000 ms or 5,000 ms (depending on expected short dropouts)
+
+### 6) View table + pagination
+- “View table” shows the dataset with paging.
+- “Rows per page” changes how many rows you see at a time.
+- “Page” jumps directly.
+
+### 7) Download CSV
+You can download either:
+- Original cleaned dataset
+- Interpolated dataset
+
+Download includes:
+- Timestamp(ms)
+- Timestamp (human readable)
+- Voltage(V)
+- Current(A)
+- Power(W)
 
 ---
 
-### Interpolation step (ms)
-If step is 200 ms, output will contain a point every 200 milliseconds:
-- 17:00:00:000
-- 17:00:00:200
-- 17:00:00:400
-...
+## C) Visualisation page: how selection mode works
 
-Smaller step => more points => bigger file.
+### 1) Plot dataset
+- **Interpolated**: plot the interpolated points (most common)
+- **Original**: plot only the original samples (raw points)
+- **Both (Overlay)**: compare both on one graph  
+  (Original = markers, Interpolated = line)
+
+### 2) Select date
+The app lists “Available dates” that exist in the data (based on Datetime).
+
+You choose a single date, then define a window inside that day.
+
+### 3) Selection mode (Day / Hour / Minute / Second / Millisecond)
+This is just a **convenient way** to select a time window:
+
+- **Day**
+  - You pick an **hour range** inside the selected day  
+  - Example: 10 → 12 means 10:00:00.000 to 12:59:59.999
+
+- **Hour**
+  - You pick one **hour**, then a **minute range** inside that hour  
+  - Example: hour=17, minutes 10→20 means 17:10:00.000 to 17:20:59.999
+
+- **Minute**
+  - You pick hour + minute, then a **second range**  
+  - Example: 17:36, seconds 10→15 means 17:36:10.000 to 17:36:15.999
+
+- **Second**
+  - You pick hour + minute + second, then a **millisecond range**  
+  - Example: 17:36:34, ms 100→300 means 17:36:34.100 to 17:36:34.300
+
+- **Millisecond**
+  - You type exact Start/End in `yyyy-mm-dd hh:mm:ss:ms` format  
+  - Use this for “exact cut” debugging.
+
+If you choose a window where no points exist:
+- you’ll see “No data points exist in this time window.”
 
 ---
 
-### Max gap allowed for interpolation (ms)  ✅ IMPORTANT
-If your real data has a big time gap (example: overnight),
-linear interpolation creates a fake straight line across the gap.
+## D) Plot options: what each setting means
 
-So we add:
-**Max gap allowed**.
-If the gap between two real samples is larger than this value,
-we output **NaN** (so plots show a break, not a fake line).
+### 1) Y scaling: Min/Max vs Robust vs Auto
+This only affects how the Y-axis range is chosen.
 
-Recommended:
-- Start with **60,000 ms (1 minute)**
+- **Min/Max (recommended)**
+  - Uses full min and max values in the selected window,
+  - Adds **padding** so the line does not touch the edges,
+  - Best for “do not cut values”.
+
+- **Robust**
+  - Uses the **1st to 99th percentile** instead of min/max,
+  - Helps when there are extreme spikes that compress the rest of the plot,
+  - Spikes might appear clipped (by design), because robust range ignores extremes.
+
+- **Auto**
+  - Plotly decides the y-range,
+  - Sometimes it looks too tight or too loose depending on data.
+
+### 2) Show markers
+- ON: shows points (dots) on top of line
+- OFF: shows only line (faster and cleaner for huge datasets)
+
+### 3) Y padding (%)
+When using Min/Max or Robust, padding expands the y-range:
+- Higher padding gives extra headroom above/below the curve.
+- If your plot *looks cut*, increase padding (e.g., 10% → 20%).
+
+### 4) Max points to draw (plot only)
+This is a **performance control**.
+If your window has too many points, the browser can lag.
+
+So the app will keep every Nth point for plotting:
+- The saved CSV is still full-resolution,
+- Only the *plot* is downsampled.
+
+### 5) Use nice Y ticks
+Chooses “nice” tick spacing (1/2/5 × 10^n style).
+This makes the Y-axis easier to read.
+
+### 6) Manual Y range (override)
+Strongest control to avoid clipping.
+If enabled:
+- you set exact min/max for Y axis,
+- the plot will use your range even if auto/min/max would choose differently.
 
 ---
 
-### Plot controls: Y-axis cutting / scaling
-If Y values look “cut”, that usually means the plot range is too tight.
-
-In this app:
-- Default Y scaling is **Min/Max + padding**, so it does **not cut values**.
-- You can increase padding.
-- You can also manually set Y range.
-- Plot drag mode is PAN, so you can pan/drag in Y direction.
-
----
-
-### Plot navigation
-- **Mouse wheel** zooms in/out
-- **Drag on plot** pans (including up/down Y-axis)
-- Use the top-right Plotly icons to zoom-box or reset.
+## E) Plot navigation tips (Plotly)
+- Mouse wheel = zoom
+- Drag on plot = PAN (including up/down Y)
+- X-axis range slider (under plot) = fast time scrolling
+- Modebar (top-right) = zoom box, reset axes, save image
 """
         )
 
@@ -116,15 +288,11 @@ In this app:
 # 4) CSV parsing helpers
 # =============================================================================
 def _norm(s: str) -> str:
-    """Normalize column names (remove spaces, lowercase) so we can match variations."""
+    """Normalize column names so we can match common variations."""
     return re.sub(r"\s+", "", str(s).strip().lower())
 
 
 def coerce_columns(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    Accept common column-name variations and rename to exactly:
-      Timestamp(ms), Voltage(V), Current(A)
-    """
     rename = {}
     for c in df.columns:
         n = _norm(c)
@@ -137,31 +305,26 @@ def coerce_columns(df: pd.DataFrame) -> pd.DataFrame:
 
     df = df.rename(columns=rename)
 
-    required = {"Timestamp(ms)", "Voltage(V)", "Current(A)"}
-    missing = required - set(df.columns)
+    need = {"Timestamp(ms)", "Voltage(V)", "Current(A)"}
+    missing = need - set(df.columns)
     if missing:
         raise ValueError(f"Missing columns: {sorted(missing)}. Found: {list(df.columns)}")
 
-    # Keep only the required columns in the desired order
     df = df[["Timestamp(ms)", "Voltage(V)", "Current(A)"]].copy()
 
-    # Convert to numeric; drop invalid rows
     df["Timestamp(ms)"] = pd.to_numeric(df["Timestamp(ms)"], errors="coerce")
     df["Voltage(V)"] = pd.to_numeric(df["Voltage(V)"], errors="coerce")
     df["Current(A)"] = pd.to_numeric(df["Current(A)"], errors="coerce")
+
     df = df.dropna(subset=["Timestamp(ms)", "Voltage(V)", "Current(A)"]).copy()
-
-    # Sort by time
     df["Timestamp(ms)"] = df["Timestamp(ms)"].astype("int64")
-    df = df.sort_values("Timestamp(ms)")
-
-    # If duplicates exist for same timestamp, average them
+    df = df.sort_values("Timestamp(ms)", ascending=True, kind="mergesort").reset_index(drop=True)
     df = df.groupby("Timestamp(ms)", as_index=False).mean(numeric_only=True)
+    df = df.sort_values("Timestamp(ms)", ascending=True, kind="mergesort").reset_index(drop=True)
     return df
 
 
 def apply_multipliers(df: pd.DataFrame, v_mul: float, c_mul: float) -> pd.DataFrame:
-    """Scale Voltage and Current if your CSV units are not directly in V/A."""
     df = df.copy()
     df["Voltage(V)"] = df["Voltage(V)"] * float(v_mul)
     df["Current(A)"] = df["Current(A)"] * float(c_mul)
@@ -172,42 +335,28 @@ def apply_multipliers(df: pd.DataFrame, v_mul: float, c_mul: float) -> pd.DataFr
 # 5) Timestamp conversion helpers
 # =============================================================================
 def fmt_ms(ts_ms: int) -> str:
-    """Unix milliseconds -> yyyy-mm-dd hh:mm:ss:ms"""
     t = pd.to_datetime(int(ts_ms), unit="ms")
     ms = int(ts_ms) % 1000
     return t.strftime("%Y-%m-%d %H:%M:%S") + f":{ms:03d}"
 
 
 def parse_ms_timestr(s: str) -> int:
-    """
-    Parse yyyy-mm-dd hh:mm:ss:ms -> unix milliseconds
-    Example: 2025-12-14 17:36:34:729
-    """
     s = s.strip()
     if s.count(":") < 3:
         raise ValueError("Format must be: yyyy-mm-dd hh:mm:ss:ms (example: 2025-12-14 17:36:34:729)")
-
     base, ms_str = s.rsplit(":", 1)
     ms = int(ms_str)
     if not (0 <= ms <= 999):
         raise ValueError("Milliseconds must be 0..999")
-
     dt = pd.to_datetime(base, format="%Y-%m-%d %H:%M:%S", errors="raise")
     return int(dt.value // 1_000_000) + ms
 
 
 def add_time_and_power(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    Add convenient columns:
-      - Datetime: pandas datetime from Timestamp(ms)
-      - Timestamp: yyyy-mm-dd hh:mm:ss:ms string (for tooltips)
-      - Power(W) = Voltage * Current
-    """
     df = df.copy()
     ts = df["Timestamp(ms)"].astype("int64")
     dt = pd.to_datetime(ts, unit="ms")
     ms = (ts % 1000).astype("int64")
-
     df["Datetime"] = dt
     df["Timestamp"] = dt.dt.strftime("%Y-%m-%d %H:%M:%S") + ":" + ms.astype(str).str.zfill(3)
     df["Power(W)"] = (df["Voltage(V)"] * df["Current(A)"]).round(3)
@@ -215,7 +364,7 @@ def add_time_and_power(df: pd.DataFrame) -> pd.DataFrame:
 
 
 # =============================================================================
-# 6) Interpolation with a "max gap" rule (prevents fake long straight lines)
+# 6) Interpolation with "max gap" rule
 # =============================================================================
 def interpolate_ms_with_gap(
     df: pd.DataFrame,
@@ -225,14 +374,6 @@ def interpolate_ms_with_gap(
     max_gap_ms: int,
     cap_rows: int = 2_000_000
 ) -> pd.DataFrame:
-    """
-    Create timestamps every step_ms.
-    For each timestamp:
-      - If it matches a real sample: use real value
-      - Else linearly interpolate between nearest neighbors ONLY if
-        (neighbor_gap <= max_gap_ms)
-      - Otherwise output NaN so plots show a break (not a fake straight line)
-    """
     if step_ms <= 0:
         raise ValueError("Step must be > 0 ms")
     if max_gap_ms <= 0:
@@ -246,16 +387,18 @@ def interpolate_ms_with_gap(
 
     x_min, x_max = int(x[0]), int(x[-1])
     if start_ms < x_min or end_ms > x_max:
-        raise ValueError(f"Start/End must be within data range: {x_min} .. {x_max} ms")
+        raise ValueError(
+            f"Start/End must be within data range:\n"
+            f"  start >= {fmt_ms(x_min)}\n"
+            f"  end   <= {fmt_ms(x_max)}"
+        )
 
     n = int((end_ms - start_ms) // step_ms) + 1
     if n > cap_rows:
         raise ValueError(f"Too many rows: {n:,}. Increase step or reduce time window.")
 
-    # Target timestamps
     t = start_ms + np.arange(n, dtype=np.int64) * step_ms
 
-    # For each t, find insertion position in x
     idx = np.searchsorted(x, t, side="left")
     right = idx
     left = idx - 1
@@ -263,22 +406,17 @@ def interpolate_ms_with_gap(
     v_out = np.full(t.shape, np.nan, dtype=float)
     c_out = np.full(t.shape, np.nan, dtype=float)
 
-    # Exact matches (if t exists in x)
     exact = (right < len(x)) & (x[right] == t)
     v_out[exact] = v[right[exact]]
     c_out[exact] = c[right[exact]]
 
-    # Interpolate where we have valid neighbors
     can = (~exact) & (left >= 0) & (right < len(x))
     if np.any(can):
         xl = x[left[can]]
         xr = x[right[can]]
         gap = xr - xl
 
-        # Only interpolate if the neighbor gap is not too large
         ok = gap <= max_gap_ms
-
-        # Linear interpolation weight
         w = (t[can] - xl) / gap
 
         vv = v[left[can]] + w * (v[right[can]] - v[left[can]])
@@ -295,16 +433,14 @@ def interpolate_ms_with_gap(
         "Voltage(V)": np.round(v_out, 3),
         "Current(A)": np.round(c_out, 3),
     })
-    out = add_time_and_power(out)
-    return out
+    return add_time_and_power(out)
 
 
 # =============================================================================
-# 7) Stats + pagination helpers
+# 7) Stats helpers
 # =============================================================================
-def dataset_stats(df: pd.DataFrame) -> dict:
-    """Compute min/max time and min/max voltage/current/power ignoring NaNs."""
-    out = {
+def dataset_stats(df: pd.DataFrame) -> Dict[str, float]:
+    out: Dict[str, float] = {
         "ts_min": int(df["Timestamp(ms)"].min()),
         "ts_max": int(df["Timestamp(ms)"].max()),
     }
@@ -336,13 +472,9 @@ def df_to_csv_bytes(df: pd.DataFrame) -> bytes:
 
 
 # =============================================================================
-# 8) Plot helpers (fix axis labels + support pan on Y)
+# 8) Plot helpers
 # =============================================================================
 def tickformatstops_default():
-    """
-    Plotly will change label format automatically depending on zoom level.
-    This reduces “axis labels disappearing” problems during zoom.
-    """
     return [
         dict(dtickrange=[None, 1000], value="%H:%M:%S.%L\n%Y-%m-%d"),
         dict(dtickrange=[1000, 60_000], value="%H:%M:%S\n%Y-%m-%d"),
@@ -353,12 +485,6 @@ def tickformatstops_default():
 
 
 def compute_y_range(df: pd.DataFrame, y_col: str, mode: str, pad_pct: float) -> Optional[Tuple[float, float]]:
-    """
-    Choose y-axis range:
-    - Auto    : Plotly decides (no clipping, but may add extra space)
-    - Min/Max : full min/max + padding (recommended to avoid cutting)
-    - Robust  : 1..99 percentile + padding (reduces spike domination)
-    """
     if mode == "Auto":
         return None
 
@@ -379,15 +505,27 @@ def compute_y_range(df: pd.DataFrame, y_col: str, mode: str, pad_pct: float) -> 
     else:
         pad = (hi - lo) * (pad_pct / 100.0)
 
-    # Expand the range so values do not get cut at the top/bottom.
     return (lo - pad, hi + pad)
 
 
+def _nice_step(span: float, target_ticks: int = 8) -> float:
+    if span <= 0:
+        return 1.0
+    raw = span / max(1, target_ticks)
+    exp = np.floor(np.log10(raw))
+    base = raw / (10 ** exp)
+    if base <= 1:
+        nice = 1
+    elif base <= 2:
+        nice = 2
+    elif base <= 5:
+        nice = 5
+    else:
+        nice = 10
+    return float(nice * (10 ** exp))
+
+
 def decimate(df: pd.DataFrame, max_points: int) -> Tuple[pd.DataFrame, int]:
-    """
-    If too many points, keep every Nth point so the browser stays smooth.
-    This does NOT change the actual saved data, only what is plotted.
-    """
     n = len(df)
     if max_points <= 0 or n <= max_points:
         return df, 1
@@ -402,18 +540,11 @@ def make_plot(
     y_mode: str,
     show_markers: bool,
     y_pad_pct: float,
-    manual_y: Optional[Tuple[float, float]] = None
+    manual_y: Optional[Tuple[float, float]] = None,
+    nice_ticks: bool = True,
+    y_tickformat: str = ".3f",
 ) -> go.Figure:
-    """
-    Create a big interactive plot:
-    - WebGL scatter for performance
-    - Range slider for time scrolling
-    - dragmode="pan" so you can pan in Y (and X)
-    - y-range is Min/Max + padding by default (so values do not get cut)
-    """
     mode = "lines+markers" if show_markers else "lines"
-
-    # IMPORTANT: Use %{y} not {y} because Plotly does the substitution, not Python.
     hover = "<b>%{customdata}</b><br>" + f"{y_col}: %{{y:.3f}}<br>" + "<extra></extra>"
 
     if manual_y is not None:
@@ -435,28 +566,33 @@ def make_plot(
         )
     )
 
+    dtick = None
+    if nice_ticks and y_range is not None:
+        span = float(y_range[1] - y_range[0])
+        dtick = _nice_step(span, target_ticks=8)
+
     fig.update_layout(
         template="plotly_dark",
         title=title,
-        height=760,
-        margin=dict(l=40, r=40, t=70, b=40),
+        height=780,
+        margin=dict(l=70, r=30, t=80, b=60),
         hovermode="x unified",
-
-        # ✅ Drag pans the plot (including Y axis)
         dragmode="pan",
-
         xaxis=dict(
             title="Time",
             tickformatstops=tickformatstops_default(),
             showgrid=True,
             gridcolor="rgba(255,255,255,0.12)",
-            rangeslider=dict(visible=True, thickness=0.10),  # time scrollbar
+            rangeslider=dict(visible=True, thickness=0.10),
+            automargin=True,
         ),
         yaxis=dict(
             title=y_col,
             showgrid=True,
             gridcolor="rgba(255,255,255,0.12)",
             zeroline=False,
+            automargin=True,
+            tickformat=y_tickformat,
             autorange=True if y_range is None else False,
         ),
     )
@@ -464,48 +600,50 @@ def make_plot(
     if y_range is not None:
         fig.update_yaxes(range=[y_range[0], y_range[1]])
 
+    if dtick is not None and dtick > 0:
+        fig.update_yaxes(dtick=dtick)
+
     return fig
 
 
 # =============================================================================
-# 9) Session state (keeps things from disappearing)
+# 9) Session state
 # =============================================================================
-if "upload_sig" not in st.session_state:
-    st.session_state.upload_sig = None
-if "raw_df" not in st.session_state:
-    st.session_state.raw_df = None
-if "interp_df" not in st.session_state:
-    st.session_state.interp_df = None
-if "page" not in st.session_state:
-    st.session_state.page = 0
-if "ui_page" not in st.session_state:
-    st.session_state.ui_page = "main"
-if "show_table" not in st.session_state:
-    st.session_state.show_table = False
+defaults = {
+    "upload_sig": None,
+    "raw_df": None,
+    "interp_df": None,
+    "page": 0,
+    "ui_page": "main",
+    "show_table": False,
+    "v_mul": 1.0,
+    "c_mul": 1.0,
+}
+for k, v in defaults.items():
+    if k not in st.session_state:
+        st.session_state[k] = v
 
 
 # =============================================================================
-# 10) MAIN PAGE: Upload → Interpolate → Table → Download
+# 10) MAIN PAGE
 # =============================================================================
 def render_main():
     st.title("CSV Upload and Interpolation Dashboard")
-
     render_help()
 
-    st.markdown("## 1) Upload your CSV file")
+    st.markdown("## 1) Upload your CSV")
     uploaded = st.file_uploader(
-        "Upload a CSV containing Timestamp(ms), Voltage(V), Current(A)",
+        "CSV must contain Timestamp(ms), Voltage(V), Current(A)",
         type=["csv"]
     )
 
-    st.markdown("## 2) (Optional) Correct units using multipliers")
+    st.markdown("## 2) Optional: multipliers (fix unit scaling)")
     c1, c2 = st.columns(2)
     with c1:
-        v_mul = st.number_input("Voltage multiplier", value=1.0, step=0.1)
+        v_mul = st.number_input("Voltage multiplier (e.g. mV→V use 0.001)", key="v_mul", step=0.1)
     with c2:
-        c_mul = st.number_input("Current multiplier", value=1.0, step=0.1)
+        c_mul = st.number_input("Current multiplier (e.g. mA→A use 0.001)", key="c_mul", step=0.1)
 
-    # Load CSV only when file OR multipliers change
     if uploaded is not None:
         file_bytes = uploaded.getvalue()
         sig_input = file_bytes + f"|v={v_mul:.6f}|c={c_mul:.6f}".encode("utf-8")
@@ -525,14 +663,26 @@ def render_main():
                 st.session_state.upload_sig = sig
 
                 s0 = dataset_stats(df0)
-                st.success(f"CSV loaded successfully. Total rows: {len(df0):,}")
-                st.write(f"Time range: **{fmt_ms(s0['ts_min'])}** → **{fmt_ms(s0['ts_max'])}**")
+                st.success(f"CSV loaded successfully. Rows: {len(df0):,}")
+                st.write(f"Time range: **{fmt_ms(int(s0['ts_min']))}** → **{fmt_ms(int(s0['ts_max']))}**")
+
+                if s0["v_max"] > 2000:
+                    st.warning(
+                        f"Voltage max looks large ({s0['v_max']:.3f}). "
+                        f"If your sensor stores mV, set Voltage multiplier = 0.001."
+                    )
+                if s0["c_max"] > 2000:
+                    st.warning(
+                        f"Current max looks large ({s0['c_max']:.3f}). "
+                        f"If your sensor stores mA, set Current multiplier = 0.001."
+                    )
+
             except Exception as e:
                 st.error(f"Error reading the CSV file: {e}")
 
     df = st.session_state.raw_df
     if df is None:
-        st.info("Please upload a CSV file to continue.")
+        st.info("Upload a CSV to continue.")
         return
 
     st.markdown("## 3) Configure interpolation")
@@ -540,15 +690,15 @@ def render_main():
 
     r1, r2 = st.columns(2)
     with r1:
-        start_text = st.text_input("Start time (yyyy-mm-dd hh:mm:ss:ms)", value=fmt_ms(s0["ts_min"]))
+        start_text = st.text_input("Start time (yyyy-mm-dd hh:mm:ss:ms)", value=fmt_ms(int(s0["ts_min"])))
     with r2:
-        end_text = st.text_input("End time (yyyy-mm-dd hh:mm:ss:ms)", value=fmt_ms(s0["ts_max"]))
+        end_text = st.text_input("End time (yyyy-mm-dd hh:mm:ss:ms)", value=fmt_ms(int(s0["ts_max"])))
 
     r3, r4, r5 = st.columns([1, 1, 2])
     with r3:
         step_ms = st.number_input("Interpolation step (ms)", value=200, min_value=1, step=1)
     with r4:
-        max_gap_ms = st.number_input("Max gap allowed for interpolation (ms)", value=60_000, min_value=1, step=1000)
+        max_gap_ms = st.number_input("Max gap allowed (ms)", value=60_000, min_value=1, step=1000)
     with r5:
         run = sbutton("Run interpolation", key="run_interp", primary=True)
 
@@ -571,29 +721,27 @@ def render_main():
         except Exception as e:
             st.error(f"Interpolation error: {e}")
 
-    st.markdown("## 4) Inspect dataset statistics")
-    choice = st.radio("Which dataset do you want to inspect?", ["Original", "Interpolated"], horizontal=True)
+    st.markdown("## 4) Dataset min/max (quick check)")
+    choice = st.radio("Choose dataset", ["Original", "Interpolated"], horizontal=True)
 
     if choice == "Interpolated" and st.session_state.interp_df is None:
-        st.warning("Interpolated dataset does not exist yet. Run interpolation first.")
+        st.warning("Interpolated dataset not available yet. Run interpolation first.")
         return
 
     show_df = df if choice == "Original" else st.session_state.interp_df
     ss = dataset_stats(show_df)
 
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Max Voltage (V)", f"{ss['v_max']:.3f}")
-    m2.metric("Max Current (A)", f"{ss['c_max']:.3f}")
-    m3.metric("Max Power (W)", f"{ss['p_max']:.3f}")
-    m4.metric("Rows", f"{len(show_df):,}")
+    cA, cB, cC, cD = st.columns(4)
+    cA.metric("Voltage (min → max)", f"{ss['v_min']:.3f} → {ss['v_max']:.3f}")
+    cB.metric("Current (min → max)", f"{ss['c_min']:.3f} → {ss['c_max']:.3f}")
+    cC.metric("Power (min → max)", f"{ss['p_min']:.3f} → {ss['p_max']:.3f}")
+    cD.metric("Rows", f"{len(show_df):,}")
 
-    st.write(f"Time range: **{fmt_ms(ss['ts_min'])}** → **{fmt_ms(ss['ts_max'])}**")
-    st.write(f"Voltage(V): {ss['v_min']:.3f} → {ss['v_max']:.3f}")
-    st.write(f"Current(A): {ss['c_min']:.3f} → {ss['c_max']:.3f}")
-    st.write(f"Power(W):   {ss['p_min']:.3f} → {ss['p_max']:.3f}")
+    st.write(f"Timestamp(ms): **{int(ss['ts_min'])} → {int(ss['ts_max'])}**")
+    st.write(f"Time range: **{fmt_ms(int(ss['ts_min']))}** → **{fmt_ms(int(ss['ts_max']))}**")
 
-    st.markdown("## 5) Table and download")
-    if sbutton("View / Hide table", key="toggle_table", primary=True):
+    st.markdown("## 5) View table + download")
+    if sbutton("View table", key="toggle_table", primary=True):
         st.session_state.show_table = not st.session_state.show_table
 
     if st.session_state.show_table:
@@ -615,78 +763,80 @@ def render_main():
 
         page_df = paginate(show_df, int(st.session_state.page), int(page_size))
         cols = ["Timestamp", "Timestamp(ms)", "Voltage(V)", "Current(A)", "Power(W)"]
-        st.dataframe(page_df[[c for c in cols if c in page_df.columns]], use_container_width=True, height=520)
+        st_dataframe_stretch(page_df[[c for c in cols if c in page_df.columns]], height=520)
 
     filename = "original.csv" if choice == "Original" else "interpolated.csv"
     download_cols = ["Timestamp(ms)", "Timestamp", "Voltage(V)", "Current(A)", "Power(W)"]
     st.download_button(
-        "Download the selected dataset as CSV",
+        "Download selected dataset as CSV",
         data=df_to_csv_bytes(show_df[[c for c in download_cols if c in show_df.columns]]),
         file_name=filename,
         mime="text/csv",
     )
 
     st.markdown("## 6) Visualisation dashboard")
-    if sbutton("Open visualisation dashboard", key="go_vis", primary=True, disabled=(st.session_state.interp_df is None)):
+    if sbutton(
+        "Open visualisation dashboard",
+        key="go_vis",
+        primary=True,
+        disabled=(st.session_state.interp_df is None)
+    ):
         st.session_state.ui_page = "visualise"
-        st.rerun()
+        _rerun()
 
 
 # =============================================================================
 # 11) VISUALISE PAGE
 # =============================================================================
 def render_visualise():
-    st.title("Visualisation Dashboard (Interpolated Data)")
-
+    st.title("Visualisation Dashboard")
     render_help()
 
-    if sbutton("Back to upload / interpolation", key="back"):
+    if sbutton("Back", key="back"):
         st.session_state.ui_page = "main"
-        st.rerun()
+        _rerun()
 
+    raw = st.session_state.raw_df
     interp = st.session_state.interp_df
-    if interp is None or len(interp) == 0:
-        st.warning("No interpolated dataset is available. Please run interpolation first.")
+
+    if raw is None:
+        st.warning("No CSV loaded.")
         return
 
-    # Make sure time columns exist
+    if interp is None or len(interp) == 0:
+        st.warning("No interpolated dataset available. Go back and run interpolation first.")
+        return
+
+    if "Datetime" not in raw.columns or "Timestamp" not in raw.columns:
+        raw = add_time_and_power(raw)
     if "Datetime" not in interp.columns or "Timestamp" not in interp.columns:
         interp = add_time_and_power(interp)
 
-    # -----------------------------
-    # A) Choose selection mode
-    # -----------------------------
-    st.markdown("## 1) Select the plotting time window")
+    st.markdown("## 1) Choose what to plot")
+    plot_source = st.selectbox("Plot dataset", ["Interpolated", "Original", "Both (Overlay)"], index=0)
 
+    st.markdown("## 2) Select the plotting time window")
     mode = st.selectbox("Selection mode", ["Day", "Hour", "Minute", "Second", "Millisecond"], index=0)
 
-    # Get all available dates
     all_dates = sorted(interp["Datetime"].dt.date.unique())
     st.write("Available dates:", ", ".join([d.strftime("%Y-%m-%d") for d in all_dates]))
     sel_date = st.selectbox("Select date", all_dates, format_func=lambda d: d.strftime("%Y-%m-%d"))
 
-    # Helper: build datetime with ms
     def dt_for(sel_d: date, hh: int, mm: int, ss: int, ms: int) -> datetime:
         return datetime.combine(sel_d, time(hh, mm, ss, ms * 1000))
 
-    # -----------------------------
-    # B) Build start_dt / end_dt based on mode
-    # -----------------------------
     if mode == "Day":
-        st.write("Choose an hour range inside the selected day.")
         h0, h1 = st.slider("Hour range", 0, 23, (0, 23), step=1)
         start_dt = dt_for(sel_date, h0, 0, 0, 0)
         end_dt = dt_for(sel_date, h1, 59, 59, 999)
 
     elif mode == "Hour":
-        st.write("Choose an hour, then choose a minute range inside that hour.")
         hour = st.selectbox("Hour", list(range(24)))
         m0, m1 = st.slider("Minute range", 0, 59, (0, 59), step=1)
         start_dt = dt_for(sel_date, hour, m0, 0, 0)
         end_dt = dt_for(sel_date, hour, m1, 59, 999)
 
     elif mode == "Minute":
-        st.write("Choose hour and minute, then choose a second range inside that minute.")
         hour = st.selectbox("Hour", list(range(24)))
         minute = st.selectbox("Minute", list(range(60)))
         s0, s1 = st.slider("Second range", 0, 59, (0, 59), step=1)
@@ -694,7 +844,6 @@ def render_visualise():
         end_dt = dt_for(sel_date, hour, minute, s1, 999)
 
     elif mode == "Second":
-        st.write("Choose hour, minute, second, then choose a millisecond range inside that second.")
         hour = st.selectbox("Hour", list(range(24)))
         minute = st.selectbox("Minute", list(range(60)))
         second = st.selectbox("Second", list(range(60)))
@@ -703,10 +852,8 @@ def render_visualise():
         end_dt = dt_for(sel_date, hour, minute, second, ms1)
 
     else:
-        st.write("Enter exact Start/End in format: yyyy-mm-dd hh:mm:ss:ms")
         default_start = datetime.combine(sel_date, time(0, 0, 0, 0)).strftime("%Y-%m-%d %H:%M:%S") + ":000"
         default_end = datetime.combine(sel_date, time(23, 59, 59, 999000)).strftime("%Y-%m-%d %H:%M:%S") + ":999"
-
         start_text = st.text_input("Start time", value=default_start)
         end_text = st.text_input("End time", value=default_end)
 
@@ -715,67 +862,68 @@ def render_visualise():
             e_ms = parse_ms_timestr(end_text)
             start_dt = pd.to_datetime(s_ms, unit="ms").to_pydatetime()
             end_dt = pd.to_datetime(e_ms, unit="ms").to_pydatetime()
-
             if start_dt.date() != sel_date or end_dt.date() != sel_date:
                 st.error("Start/End must be within the selected date.")
                 return
             if end_dt <= start_dt:
-                st.error("End time must be greater than start time.")
+                st.error("End must be greater than start.")
                 return
         except Exception as e:
             st.error(f"Invalid Start/End: {e}")
             return
 
-    st.markdown("### Selected window")
-    st.write("Start:", start_dt)
-    st.write("End:", end_dt)
+    st.caption(f"Selected window: {start_dt}  →  {end_dt}")
 
-    # Filter interpolated data to the selected window
-    mask = (interp["Datetime"] >= pd.Timestamp(start_dt)) & (interp["Datetime"] <= pd.Timestamp(end_dt))
-    df_win = interp.loc[mask].copy()
+    def window_df(df_in: pd.DataFrame) -> pd.DataFrame:
+        mask = (df_in["Datetime"] >= pd.Timestamp(start_dt)) & (df_in["Datetime"] <= pd.Timestamp(end_dt))
+        return df_in.loc[mask].copy()
 
-    if df_win.empty:
-        st.warning("No data points exist in this time window.")
+    raw_win = window_df(raw)
+    int_win = window_df(interp)
+
+    if plot_source == "Original" and raw_win.empty:
+        st.warning("No original points in this time window.")
+        return
+    if plot_source == "Interpolated" and int_win.empty:
+        st.warning("No interpolated points in this time window.")
+        return
+    if plot_source == "Both (Overlay)" and raw_win.empty and int_win.empty:
+        st.warning("No points in this time window.")
         return
 
-    # -----------------------------
-    # C) Plot options
-    # -----------------------------
-    st.markdown("## 2) Plot options")
-
+    st.markdown("## 3) Plot options (looks + performance)")
     p1, p2, p3, p4 = st.columns([1, 1, 1, 2])
     with p1:
-        # Default = Min/Max because user wants NO CUTTING
-        y_mode = st.selectbox("Y-axis scaling", ["Min/Max", "Robust", "Auto"], index=0)
+        y_mode = st.selectbox("Y scaling", ["Min/Max", "Robust", "Auto"], index=0)
     with p2:
         show_markers = st.checkbox("Show markers", value=True)
     with p3:
-        y_pad_pct = st.slider("Y padding (%)", 0, 50, 10, 1)
+        y_pad_pct = st.slider("Y padding (%)", 0, 80, 15, 1)
     with p4:
         max_points = st.number_input("Max points to draw (plot only)", value=200000, min_value=5000, step=5000)
 
-    # Optional manual Y range (sometimes useful for debugging)
-    use_manual_y = st.checkbox("Manually set Y range (strongest way to avoid clipping)", value=False)
+    nice_ticks = st.checkbox("Use nice Y ticks (based on min/max)", value=True)
+    use_manual_y = st.checkbox("Manual Y range (override)", value=False)
 
-    # Decimate only for plotting performance
-    df_plot, stride = decimate(df_win, int(max_points))
+    def choose_plot_df() -> Tuple[pd.DataFrame, int]:
+        if plot_source == "Original":
+            return decimate(raw_win, int(max_points))
+        if plot_source == "Interpolated":
+            return decimate(int_win, int(max_points))
+        d1, s1 = decimate(raw_win, max(5000, int(max_points // 2)))
+        d2, s2 = decimate(int_win, max(5000, int(max_points // 2)))
+        return (d2, max(s1, s2))
+
+    df_plot, stride = choose_plot_df()
     if stride > 1:
-        st.info(f"Plot downsampled: every {stride}th point used ({len(df_plot):,} points drawn).")
-    else:
-        st.info(f"Plotting all points in window: {len(df_plot):,}")
+        st.info(f"Plot downsampled for performance (stride ~ {stride}).")
 
-    st.caption("Tip: Drag on the plot to PAN (including up/down Y-axis). Mouse wheel zoom is enabled. Use the range slider under X-axis to scroll time.")
-
-    # -----------------------------
-    # D) Make plots (Voltage / Current / Power)
-    # -----------------------------
     tabs = st.tabs(["Time vs Voltage", "Time vs Current", "Time vs Power"])
 
-    # Helper: create a manual y-range slider for a given column
-    def manual_y_slider_for(col_name: str) -> Optional[Tuple[float, float]]:
+    def manual_y_slider_for(df_in: pd.DataFrame, col_name: str) -> Optional[Tuple[float, float]]:
         if not use_manual_y:
             return None
-        arr = df_plot[col_name].to_numpy(dtype=float)
+        arr = df_in[col_name].to_numpy(dtype=float)
         arr = arr[np.isfinite(arr)]
         if arr.size == 0:
             return None
@@ -786,24 +934,66 @@ def render_visualise():
             hi += 1.0
         return st.slider(f"Manual Y range for {col_name}", min_value=lo, max_value=hi, value=(lo, hi))
 
+    def overlay_plot(base_fig: go.Figure, col_name: str):
+        if plot_source != "Both (Overlay)":
+            return base_fig
+        raw_d, _ = decimate(raw_win, max(5000, int(max_points // 2)))
+        int_d, _ = decimate(int_win, max(5000, int(max_points // 2)))
+
+        base_fig.add_trace(
+            go.Scattergl(
+                x=raw_d["Datetime"],
+                y=raw_d[col_name],
+                mode="markers",
+                marker=dict(size=4),
+                customdata=raw_d["Timestamp"],
+                hovertemplate="<b>%{customdata}</b><br>" + f"{col_name}: %{{y:.3f}}<br><extra>Original</extra>",
+                name="Original",
+            )
+        )
+        base_fig.add_trace(
+            go.Scattergl(
+                x=int_d["Datetime"],
+                y=int_d[col_name],
+                mode="lines",
+                line=dict(width=2),
+                customdata=int_d["Timestamp"],
+                hovertemplate="<b>%{customdata}</b><br>" + f"{col_name}: %{{y:.3f}}<br><extra>Interpolated</extra>",
+                name="Interpolated",
+            )
+        )
+        return base_fig
+
     with tabs[0]:
-        man = manual_y_slider_for("Voltage(V)")
-        fig = make_plot(df_plot, "Voltage(V)", "Time vs Voltage", y_mode, show_markers, y_pad_pct, manual_y=man)
-        st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": True, "scrollZoom": True})
+        man = manual_y_slider_for(df_plot, "Voltage(V)")
+        fig = make_plot(
+            df_plot, "Voltage(V)", "Time vs Voltage",
+            y_mode=y_mode, show_markers=show_markers, y_pad_pct=y_pad_pct,
+            manual_y=man, nice_ticks=nice_ticks, y_tickformat=".3f"
+        )
+        st_plotly_chart_stretch(overlay_plot(fig, "Voltage(V)"), config={"displayModeBar": True, "scrollZoom": True})
 
     with tabs[1]:
-        man = manual_y_slider_for("Current(A)")
-        fig = make_plot(df_plot, "Current(A)", "Time vs Current", y_mode, show_markers, y_pad_pct, manual_y=man)
-        st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": True, "scrollZoom": True})
+        man = manual_y_slider_for(df_plot, "Current(A)")
+        fig = make_plot(
+            df_plot, "Current(A)", "Time vs Current",
+            y_mode=y_mode, show_markers=show_markers, y_pad_pct=y_pad_pct,
+            manual_y=man, nice_ticks=nice_ticks, y_tickformat=".3f"
+        )
+        st_plotly_chart_stretch(overlay_plot(fig, "Current(A)"), config={"displayModeBar": True, "scrollZoom": True})
 
     with tabs[2]:
-        man = manual_y_slider_for("Power(W)")
-        fig = make_plot(df_plot, "Power(W)", "Time vs Power", y_mode, show_markers, y_pad_pct, manual_y=man)
-        st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": True, "scrollZoom": True})
+        man = manual_y_slider_for(df_plot, "Power(W)")
+        fig = make_plot(
+            df_plot, "Power(W)", "Time vs Power",
+            y_mode=y_mode, show_markers=show_markers, y_pad_pct=y_pad_pct,
+            manual_y=man, nice_ticks=nice_ticks, y_tickformat=".3f"
+        )
+        st_plotly_chart_stretch(overlay_plot(fig, "Power(W)"), config={"displayModeBar": True, "scrollZoom": True})
 
 
 # =============================================================================
-# 12) Router (simple two-page app)
+# 12) Router
 # =============================================================================
 if st.session_state.ui_page == "visualise":
     render_visualise()
